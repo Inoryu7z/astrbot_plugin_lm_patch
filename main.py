@@ -24,6 +24,7 @@ from .core.diary_filter import (
     install_with_retries as install_diary_filter_with_retries,
     uninstall_diary_filter,
 )
+from .core.forget_rule import split_index_for_rounds, user_message_indices
 from .core.llm_helper import LLMHelper
 from .core.lm_client import LMClient
 from .core.memory_compactor import MemoryCompactor
@@ -392,6 +393,11 @@ class LMPatchPlugin(Star):
         本钩子在 /forget 执行后，同步删除 livingmemory 中对应的最新 N 轮
         消息，使其不计入轮次也不会被总结进记忆。
 
+        **轮次定义必须与 amnesia 保持一致**：amnesia v1.1.7（2026-09-01）起
+        改为「以每条 user 消息作为独立轮次起点」，并明确不再依赖历史长度的
+        奇偶性。本钩子同步改为调用 `core/forget_rule.split_index_for_rounds`
+        —— 该函数是本插件里这条规则的唯一来源，amnesia 再改时只同步它。
+
         ⚠️ 不兼容 amnesia 的 /cancel_forget 反悔机制：反悔时 AstrBot 侧
         恢复，但 livingmemory 侧不恢复（影响是"少记"，而非"记错"）。
         """
@@ -449,30 +455,19 @@ class LMPatchPlugin(Star):
                 logger.debug(f"[LMPatch] /forget 补丁：session={session_id} 无消息，跳过")
                 return
 
-            # 获取全部消息（按时间升序），用于从后往前找 N 个 (user, assistant) 对
+            # 获取全部消息（按时间升序），用于定位最近 N 轮的切割点
             messages = await store.get_messages_range(
                 session_id, offset=0, limit=total
             )
 
-            # 从后往前查找 N 个 user+assistant 对的切割点
-            split_index = len(messages)
-            rounds_found = 0
-            for i in range(len(messages) - 1, 0, -2):
-                msg_curr = messages[i]
-                msg_prev = messages[i - 1]
-                if (
-                    getattr(msg_curr, "role", None) == "assistant"
-                    and getattr(msg_prev, "role", None) == "user"
-                ):
-                    rounds_found += 1
-                    if rounds_found == round_count:
-                        split_index = i - 1
-                        break
-
-            if split_index == len(messages):
+            # 与 amnesia v1.1.7 对齐：以每条 user 消息为轮次起点定位切割点
+            # （规则与依据见 core/forget_rule.py；不要再退回「(user, assistant) 成对回溯」）
+            split_index = split_index_for_rounds(messages, round_count)
+            if split_index is None:
+                rounds_found = len(user_message_indices(messages))
                 logger.warning(
                     f"[LMPatch] /forget 补丁：livingmemory 中只找到 {rounds_found} 轮"
-                    f"可删除（请求 {round_count} 轮），session={session_id}"
+                    f"可删除（请求 {round_count} 轮），session={session_id}，本次不删除"
                 )
                 return
 
