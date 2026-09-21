@@ -123,6 +123,9 @@ class LMPatchPlugin(Star):
             # 4. 启动日记过滤补丁安装任务（后台等待 livingmemory 就绪后安装）
             self._start_diary_filter_install()
 
+            # 5. 自检：补丁钩子是否被「可用插件」名单过滤（被过滤时静默失效，需告警）
+            self._check_hooks_not_filtered()
+
             self._initialized = True
             logger.info(
                 f"[LMPatch] 初始化完成："
@@ -132,6 +135,64 @@ class LMPatchPlugin(Star):
             )
         except Exception as e:
             logger.error(f"[LMPatch] 初始化失败: {e}", exc_info=True)
+
+    # ==================== 启动自检 ====================
+
+    def _check_hooks_not_filtered(self) -> None:
+        """自检：本插件的补丁钩子是否被 AstrBot 的「可用插件」名单过滤掉。
+
+        AstrBot 分发事件钩子时会按 event.plugins_name 过滤 handler
+        （call_event_hook → get_handlers_by_event_type），而 plugins_name 取自
+        当前**配置文件**（abconf）的 plugin_set（WebUI 里的「可用插件」）。
+        名单既不是 ["*"] 又不含本插件时，本插件注册的所有 handler 会被静默丢弃：
+        /reset、/forget 两条补丁完全失效，且不会有任何报错 —— 极难排查。
+
+        插件无法绕过这份名单（所有 EventType 钩子都要过 get_handlers_by_event_type，
+        也拿不到 reserved 身份），因此这里只能主动检测并给出可操作的告警。
+
+        自检失败一律静默（DEBUG），绝不影响插件运行。
+        """
+        try:
+            mgr = getattr(self.context, "astrbot_config_mgr", None)
+            confs: dict[str, Any] = {}
+            if mgr is not None:
+                confs = getattr(mgr, "confs", None) or {}
+
+            if not confs:
+                # 旧版 AstrBot 没有配置文件管理器，退化为只检查默认配置
+                try:
+                    confs = {"default": self.context.get_config()}
+                except Exception:
+                    return
+
+            abconf_data = getattr(mgr, "abconf_data", None) if mgr is not None else None
+
+            blocked: list[str] = []
+            for conf_id, conf in confs.items():
+                try:
+                    plugin_set = conf.get("plugin_set", ["*"])
+                except Exception:
+                    continue
+                if not isinstance(plugin_set, list) or "*" in plugin_set:
+                    continue
+                if PLUGIN_NAME not in plugin_set:
+                    label = ""
+                    if isinstance(abconf_data, dict):
+                        meta = abconf_data.get(str(conf_id))
+                        if isinstance(meta, dict):
+                            label = str(meta.get("name") or "")
+                    blocked.append(f"{label}（{conf_id}）" if label else str(conf_id))
+
+            if blocked:
+                logger.warning(
+                    f"[LMPatch] 补丁钩子已被 AstrBot 的「可用插件」名单过滤，"
+                    f"以下配置未勾选 {PLUGIN_NAME}：{'; '.join(blocked)}。"
+                    f"在这些配置生效的会话里，/reset 与 /forget 两条补丁会被静默跳过"
+                    f"（不会产生任何报错或日志）。"
+                    f"请在 WebUI「插件 → 可用插件」中勾选本插件并重启 AstrBot。"
+                )
+        except Exception as e:
+            logger.debug(f"[LMPatch] 可用插件自检失败（不影响运行）: {e}")
 
     # ==================== 日记过滤补丁 ====================
 
@@ -243,26 +304,34 @@ class LMPatchPlugin(Star):
 
     @filter.after_message_sent()
     async def handle_session_reset_patch(self, event: AstrMessageEvent):
-        """[Patch] 兼容 AstrBot 4.26+ 的 /reset 信号键名变更。
+        """[Patch] /reset 后复核并兜底清空 livingmemory 的会话上下文。
 
-        AstrBot 在某次版本升级中把 /reset 的 extra 键名从 _clean_ltm_session
-        改为 _clean_group_context_session，但旧版 livingmemory 仍只监听旧键名，
-        导致 /reset 后 livingmemory 的会话清理钩子不触发，旧对话消息仍留在
-        livingmemory 自己的数据库里，最终被总结进长期记忆。
+        AstrBot 4.26+ 把 /reset 的 extra 键名从 _clean_ltm_session 改为
+        _clean_group_context_session，旧版 livingmemory 只监听旧键名，导致
+        /reset 后对话消息仍留在 livingmemory 自己的数据库里，最终被总结进
+        长期记忆（"重置后 Bot 还记得重置前的事"）。
 
-        本钩子监听新键名 _clean_group_context_session，触发后调用 livingmemory
-        的 event_handler.handle_session_reset 完成清理。若当前 livingmemory 已
-        自行监听该信号（v2.6.0-beta.2+），则跳过，避免重复清理。
+        v1.1.6 及以前：本钩子无条件代为触发清理（与 livingmemory 自身钩子重复，
+        幂等，但日志里会出现两条清理记录）。
+
+        v1.1.7：改为探测 livingmemory 源码里是否有 _clean_group_context_session
+        字符串，有就让位。**这是能力探测，不是结果验证** —— AstrBot 的钩子分发会
+        按当前配置文件的「可用插件」名单过滤 handler（plugins_name），
+        "livingmemory 有能力处理" 并不等于 "它的钩子真会被调用"；一旦它被过滤
+        或被更早的 handler 用 stop_event 中断，就会变成两边都不清理的静默失效。
+
+        v1.1.8：不再依赖对方，改为**运行时复核结果**——直接读 livingmemory 中该
+        会话的消息条数：为 0 说明已被清理，无需干预；仍有残留则兜底补一次。
+
+        复核是无竞态的：call_event_hook 串行 await 各 after_message_sent handler，
+        本次钩子执行期间不可能有新消息写入，因此不会误删用户刚发的新消息。
+        顺序也无关：无论两个钩子谁先执行，最终结果都一致（幂等）。
         """
         if not event.get_extra("_clean_group_context_session", False):
             return
 
-        # 新版 livingmemory（v2.6.0-beta.2+）已自行监听 _clean_group_context_session，
-        # 由它自己清理即可，lm_patch 无需再代为触发（避免 clear_session 重复执行）。
-        if self.lm_client.livingmemory_handles_group_context_reset():
-            logger.debug(
-                "[LMPatch] /reset 补丁：livingmemory 已自行监听 _clean_group_context_session，跳过"
-            )
+        session_id = event.unified_msg_origin
+        if not session_id:
             return
 
         plugin = await self.lm_client.get_plugin()
@@ -275,11 +344,41 @@ class LMPatchPlugin(Star):
             logger.debug("[LMPatch] /reset 补丁：livingmemory 无 event_handler，跳过")
             return
 
+        conv_mgr = getattr(event_handler, "conversation_manager", None)
+        if conv_mgr is None:
+            logger.debug("[LMPatch] /reset 补丁：livingmemory 无 conversation_manager，跳过")
+            return
+
+        store = getattr(conv_mgr, "store", None)
+        if store is None or getattr(store, "connection", None) is None:
+            logger.debug("[LMPatch] /reset 补丁：livingmemory 会话存储不可用，跳过")
+            return
+
+        # 复核：该会话在 livingmemory 里还剩多少条消息
+        try:
+            remaining = await store.get_message_count(session_id)
+        except Exception as e:
+            logger.warning(
+                f"[LMPatch] /reset 补丁：复核 livingmemory 会话消息数失败，"
+                f"将直接兜底清理（幂等）: {e}"
+            )
+            remaining = -1
+
+        if remaining == 0:
+            logger.debug(
+                "[LMPatch] /reset 补丁：livingmemory 已自行清空该会话，无需补清"
+            )
+            return
+
+        # 仍有残留（或复核失败）→ 兜底补一次清理
         try:
             await event_handler.handle_session_reset(event)
-            logger.info("[LMPatch] 已通过补丁钩子触发 livingmemory 会话清理（_clean_group_context_session）")
+            residue = remaining if remaining >= 0 else "未知"
+            logger.info(
+                f"[LMPatch] /reset 补丁：livingmemory 未清空该会话（残留 {residue} 条），已兜底补清"
+            )
         except Exception as e:
-            logger.warning(f"[LMPatch] 通过补丁钩子触发 livingmemory 会话清理失败: {e}")
+            logger.warning(f"[LMPatch] /reset 补丁：兜底清理 livingmemory 会话失败: {e}")
 
     @filter.after_message_sent()
     async def handle_forget_patch(self, event: AstrMessageEvent):
