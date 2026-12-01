@@ -98,6 +98,20 @@ class LMClient:
             return None
         return getattr(initializer, "memory_engine", None)
 
+    async def get_conversation_manager(self) -> Any:
+        """获取 livingmemory 的 ConversationManager 实例。
+
+        用于 /lmpause 的会话暂停补丁：消息写入与总结进度都在这个对象上，
+        拿不到它就无法拦截写入、也无法在恢复时截断 last_summarized_index。
+        """
+        plugin = await self.get_plugin()
+        if plugin is None:
+            return None
+        event_handler = getattr(plugin, "event_handler", None)
+        if event_handler is None:
+            return None
+        return getattr(event_handler, "conversation_manager", None)
+
     async def is_available(self) -> bool:
         """检查 livingmemory 是否已加载并初始化完成。"""
         return await self.get_memory_engine() is not None

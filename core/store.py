@@ -117,6 +117,13 @@ class Store:
             );
 
             INSERT OR IGNORE INTO init_state (id, status) VALUES (1, 'idle');
+
+            CREATE TABLE IF NOT EXISTS pause_state (
+                session_id TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'paused',
+                paused_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
         """)
         # Migration: 为已存在的 pending_proposals 表补齐新列
         await self._migrate_proposals_table()
@@ -540,5 +547,48 @@ class Store:
             "current_persona_id = NULL, error = NULL, "
             "updated_at = ? WHERE id = 1",
             (time.time(),),
+        )
+        await self._db.commit()
+
+    # ------------------------------------------------------------------
+    # 会话暂停状态（/lmpause）
+    # ------------------------------------------------------------------
+
+    async def list_pause_states(self) -> list[dict[str, Any]]:
+        """列出全部暂停状态行。"""
+        if self._db is None:
+            return []
+        cursor = await self._db.execute(
+            "SELECT session_id, state, paused_at, expires_at FROM pause_state"
+        )
+        rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def upsert_pause_state(
+        self,
+        session_id: str,
+        state: str,
+        paused_at: float,
+        expires_at: float,
+    ) -> None:
+        """写入或更新一个会话的暂停状态。"""
+        if self._db is None:
+            return
+        await self._db.execute(
+            "INSERT INTO pause_state (session_id, state, paused_at, expires_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET "
+            "state = excluded.state, paused_at = excluded.paused_at, "
+            "expires_at = excluded.expires_at",
+            (session_id, state, paused_at, expires_at),
+        )
+        await self._db.commit()
+
+    async def delete_pause_state(self, session_id: str) -> None:
+        """删除一个会话的暂停状态。"""
+        if self._db is None:
+            return
+        await self._db.execute(
+            "DELETE FROM pause_state WHERE session_id = ?", (session_id,)
         )
         await self._db.commit()
